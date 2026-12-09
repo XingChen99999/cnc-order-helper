@@ -1,0 +1,23 @@
+name: Build and release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build desktop app
+        shell: pwsh
+        run: .\build.ps1 -Version $env:GITHUB_REF_NAME
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: gh release create "$env:GITHUB_REF_NAME" ".\dist\CncOrderHelper.exe" --verify-tag --generate-notes

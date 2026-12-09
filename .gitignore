@@ -1,0 +1,12 @@
+outputs/
+*.user
+*.suo
+*.pdb
+*.log
+bin/
+obj/
+.vs/
+.idea/
+
+dist/
+
