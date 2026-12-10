@@ -190,9 +190,13 @@ class MainForm : Form
             var serializer = new JavaScriptSerializer();
             var release = serializer.Deserialize<Dictionary<string, object>>(json);
             string tag = Convert.ToString(release["tag_name"]);
-            var assets = (object[])release["assets"];
-            foreach (Dictionary<string, object> asset in assets.Cast<Dictionary<string, object>>())
+            var assets = release["assets"] as System.Collections.IEnumerable;
+            if (assets == null)
+                throw new InvalidOperationException("GitHub Release 附件列表格式无效。");
+            foreach (object item in assets)
             {
+                var asset = item as Dictionary<string, object>;
+                if (asset == null) continue;
                 if (!string.Equals(Convert.ToString(asset["name"]), "CncOrderHelper.exe",
                     StringComparison.OrdinalIgnoreCase)) continue;
                 string digest = asset.ContainsKey("digest") ? Convert.ToString(asset["digest"]) : "";
