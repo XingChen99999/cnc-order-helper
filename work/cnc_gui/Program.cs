@@ -300,9 +300,9 @@ class MainForm : Form
             Color.FromArgb(30, 60, 70), 210);
         updateButton.Location = new Point(pin.Left - updateButton.Width - 8, 16);
         updateButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        updateButton.BringToFront();
         updateButton.Click += async (s, e) => await CheckForUpdates(true);
         Controls.Add(updateButton);
+        updateButton.BringToFront();
 
         AddLabel(root, "浏览器", 0);
         var browserChoices = new FlowLayoutPanel { Anchor = AnchorStyles.Left, AutoSize = true, WrapContents = false, Margin = Padding.Empty };
