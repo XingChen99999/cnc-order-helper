@@ -594,8 +594,17 @@ class MainForm : Form
 
     void RefreshWindows(bool searchTabs = false)
     {
-        var old = new HashSet<IntPtr>(windowBox.CheckedItems.Cast<BrowserWindow>().Select(w => w.Handle));
-        var windows = FindWindows(searchTabs);
+        var old = GetCheckedWindowHandles();
+        ReplaceWindows(FindWindows(searchTabs), old);
+    }
+
+    HashSet<IntPtr> GetCheckedWindowHandles()
+    {
+        return new HashSet<IntPtr>(windowBox.CheckedItems.Cast<BrowserWindow>().Select(w => w.Handle));
+    }
+
+    void ReplaceWindows(List<BrowserWindow> windows, HashSet<IntPtr> old)
+    {
         windowBox.Items.Clear();
         foreach (var w in windows)
         {
@@ -615,24 +624,41 @@ class MainForm : Form
         return windows;
     }
 
-    void FocusSelectedWindow()
+    async void FocusSelectedWindow()
     {
         try
         {
             var windows = SelectedWindows();
             var w = windows.FirstOrDefault(x => x == windowBox.SelectedItem) ?? windows[0];
-            foreach (var item in windows)
-                if (IsIconic(item.Handle)) ShowWindowAsync(item.Handle, 9);
-            if (BringBrowserForward(w.Handle)) Say("已打开所勾选的窗口，当前前台：" + w.Process + "。");
+            bool activated = await Task.Run(() =>
+            {
+                foreach (var item in windows)
+                    if (IsIconic(item.Handle)) ShowWindowAsync(item.Handle, 9);
+                return BringBrowserForward(w.Handle);
+            });
+            if (IsDisposed) return;
+            if (activated) Say("已打开所勾选的窗口，当前前台：" + w.Process + "。");
             else Say("已请求恢复所勾选的窗口；未能将 " + w.Process + " 切到前台。");
         }
         catch (Exception ex) { Say("无法打开窗口：" + ex.Message); }
     }
 
-    void FindAndOpenWindow()
+    async void FindAndOpenWindow()
     {
         var current = windowBox.SelectedItem as BrowserWindow;
-        RefreshWindows(true);
+        var checkedHandles = GetCheckedWindowHandles();
+        try
+        {
+            status.Text = "正在检查已打开浏览器的标签…";
+            var windows = await Task.Run(new Func<List<BrowserWindow>>(() => FindWindows(true)));
+            if (IsDisposed) return;
+            ReplaceWindows(windows, checkedHandles);
+        }
+        catch (Exception ex)
+        {
+            Say("查找浏览器标签失败：" + ex.Message);
+            return;
+        }
         if (windowBox.Items.Count == 0)
         {
             Say("没有找到标题含“嘉立创”的窗口。请在目标浏览器切到嘉立创标签页后重试。");
@@ -750,44 +776,84 @@ class MainForm : Form
         int batchId = runId;
         if (windows.Count > 1)
         {
-            foreach (var window in windows) PrepareBrowser(window);
             var token = cts.Token;
-            var results = await Task.WhenAll(windows.Select(window => Task.Run(() =>
-                SubmitFirstStep(window, token))));
-            if (!running || batchId != runId) return;
-            pendingWindows = new Queue<BrowserWindow>();
-            for (int i = 0; i < windows.Count; i++)
+            try
             {
-                Say("[" + windows[i].Process + "] " + results[i].Item2);
-                if (results[i].Item1) pendingWindows.Enqueue(windows[i]);
-                else ShowOrderNotice(windows[i], results[i].Item2);
+                var plans = await Task.Run(() =>
+                {
+                    var prepared = new List<FirstStepPlan>();
+                    foreach (var window in windows)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        PrepareBrowser(window);
+                        prepared.Add(PrepareFirstStep(window, token));
+                    }
+                    return prepared;
+                });
+                var results = await Task.WhenAll(plans.Select(plan => Task.Run(() =>
+                    InvokeFirstStep(plan, token))));
+                if (!running || batchId != runId) return;
+                pendingWindows = new Queue<BrowserWindow>();
+                for (int i = 0; i < windows.Count; i++)
+                {
+                    Say("[" + windows[i].Process + "] " + results[i].Item2);
+                    if (results[i].Item1) pendingWindows.Enqueue(windows[i]);
+                    else ShowOrderNotice(windows[i], results[i].Item2);
+                }
+                if (pendingWindows.Count == 0)
+                    FinishAttempt(windows[0], "本轮没有可继续处理的窗口。", false);
+                else
+                    AttemptOnce(pendingWindows.Dequeue(), true);
             }
-            if (pendingWindows.Count == 0)
-                FinishAttempt(windows[0], "本轮没有可继续处理的窗口。", false);
-            else
-                AttemptOnce(pendingWindows.Dequeue(), true);
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                if (running && batchId == runId)
+                    FinishAttempt(windows[0], "批次准备失败：" + ex.Message);
+            }
             return;
         }
         pendingWindows = new Queue<BrowserWindow>(windows);
         var next = pendingWindows.Dequeue();
-        int id = runId;
-        BeginInvoke(new Action(() => { if (running && id == runId) AttemptOnce(next); }));
+        AttemptOnce(next);
     }
 
-    Tuple<bool, string> SubmitFirstStep(BrowserWindow window, CancellationToken token)
+    sealed class FirstStepPlan
+    {
+        public AutomationElement Button;
+        public string Message;
+        public bool Ready;
+    }
+
+    FirstStepPlan PrepareFirstStep(BrowserWindow window, CancellationToken token)
     {
         try
         {
             token.ThrowIfCancellationRequested();
             var notice = FindNoticeButton(GetDocument(window));
             if (notice != null && !notice.Current.IsOffscreen)
-                return Tuple.Create(true, "说明弹窗已经打开。");
+                return new FirstStepPlan { Ready = true, Message = "说明弹窗已经打开。" };
             var button = GetSubmitButton(window);
-            if (button == null) return Tuple.Create(false, "未找到可用的特价单或免费单按钮。");
+            if (button == null)
+                return new FirstStepPlan { Ready = false, Message = "未找到可用的特价单或免费单按钮。" };
             string name = button.Current.Name;
+            return new FirstStepPlan { Ready = true, Button = button, Message = "已触发「" + name + "」。" };
+        }
+        catch (Exception ex)
+        {
+            return new FirstStepPlan { Ready = false, Message = "首步提交未完成：" + ex.Message };
+        }
+    }
+
+    Tuple<bool, string> InvokeFirstStep(FirstStepPlan plan, CancellationToken token)
+    {
+        if (!plan.Ready) return Tuple.Create(false, plan.Message);
+        if (plan.Button == null) return Tuple.Create(true, plan.Message);
+        try
+        {
             token.ThrowIfCancellationRequested();
-            ((InvokePattern)button.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
-            return Tuple.Create(true, "已触发「" + name + "」。");
+            ((InvokePattern)plan.Button.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+            return Tuple.Create(true, plan.Message);
         }
         catch (Exception ex)
         {
@@ -808,7 +874,8 @@ class MainForm : Form
                 if (!token.IsCancellationRequested && !IsDisposed)
                     BeginInvoke(new Action(() =>
                     {
-                        if (running && runId == id) PrepareBrowser(windows[0]);
+                        if (running && runId == id)
+                            Task.Run(() => PrepareBrowser(windows[0]));
                     }));
                 var delay = when - DateTime.Now;
                 if (delay > TimeSpan.Zero) await Task.Delay(delay, token);
@@ -822,6 +889,13 @@ class MainForm : Form
     void AttemptOnce(BrowserWindow w, bool firstStepAlreadyHandled = false)
     {
         if (!running) return;
+        int id = runId;
+        Task.Run(() => AttemptOnceCore(w, firstStepAlreadyHandled, id));
+    }
+
+    void AttemptOnceCore(BrowserWindow w, bool firstStepAlreadyHandled, int id)
+    {
+        if (!running || id != runId) return;
         try
         {
             if (!IsWindowVisible(w.Handle))
@@ -848,9 +922,11 @@ class MainForm : Form
                 QueueFeedback(w);
                 return;
             }
+            if (!running || id != runId) return;
             var button = GetSubmitButton(w);
             if (button == null || !button.Current.IsEnabled)
                 throw new Exception("到点时没有可用的特价单或免费单提交按钮。");
+            if (!running || id != runId) return;
             termsHandled = false; orderSubmitHandled = false; feedbackChecks = 0;
             string name = button.Current.Name;
             ((InvokePattern)button.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
@@ -885,13 +961,17 @@ class MainForm : Form
         int delayMilliseconds = feedbackChecks < FastFeedbackChecks ? 150 : 700;
         Task.Run(async () =>
         {
-            await Task.Delay(delayMilliseconds);
-            if (!IsDisposed) BeginInvoke(new Action(() =>
+            try
             {
-                if (!running || id != runId) return;
-                try { ProcessFeedback(w, GetPageText(w)); }
-                catch (Exception ex) { FinishAttempt(w, "读取页面失败：" + ex.Message); }
-            }));
+                await Task.Delay(delayMilliseconds);
+                if (IsDisposed || !running || id != runId) return;
+                ProcessFeedback(w, GetPageText(w), id);
+            }
+            catch (Exception ex)
+            {
+                if (running && id == runId)
+                    FinishAttempt(w, "读取页面失败：" + ex.Message);
+            }
         });
     }
 
@@ -1025,11 +1105,23 @@ class MainForm : Form
                GetAncestor(WindowFromPoint(point), 2) == window.Handle;
     }
 
+    bool GetTopMostState()
+    {
+        if (!InvokeRequired) return TopMost;
+        return (bool)Invoke(new Func<bool>(() => TopMost));
+    }
+
+    void SetTopMostState(bool value)
+    {
+        if (InvokeRequired) Invoke(new Action(() => TopMost = value));
+        else TopMost = value;
+    }
+
     bool EnsureVisibleNoticeChecked(BrowserWindow window)
     {
-        bool wasTopMost = TopMost;
+        bool wasTopMost = GetTopMostState();
         bool requestedMaximize = false;
-        TopMost = false;
+        SetTopMostState(false);
         try
         {
             if (!BringBrowserForward(window.Handle)) return false;
@@ -1050,7 +1142,7 @@ class MainForm : Form
         finally
         {
             if (requestedMaximize) ShowWindowAsync(window.Handle, 9);
-            TopMost = wasTopMost;
+            SetTopMostState(wasTopMost);
         }
     }
 
@@ -1123,12 +1215,13 @@ class MainForm : Form
         return color.R < 110 && color.G > color.R + 45 && color.B > color.G + 25;
     }
 
-    bool HandleKnownTerms(BrowserWindow w)
+    bool HandleKnownTerms(BrowserWindow w, int id)
     {
-        if (termsHandled) return false;
+        if (termsHandled || !running || id != runId) return false;
         var doc = GetDocument(w);
         var confirm = FindNoticeButton(doc);
         if (confirm == null) return false;
+        if (!running || id != runId) return false;
         var checkbox = FindNoticeCheckbox(doc);
         object pattern;
         bool checkedNotice = checkbox != null && checkbox.TryGetCurrentPattern(TogglePattern.Pattern, out pattern)
@@ -1148,6 +1241,7 @@ class MainForm : Form
         }
         if (confirm == null || confirm.Current.IsOffscreen || !confirm.Current.IsEnabled)
             throw new Exception("“我已阅读并知悉”仍不可用。方框只点过一次，没有重复点。");
+        if (!running || id != runId) return false;
         termsHandled = true;
         if (!ClickElement(confirm)) throw new Exception("无法点击“我已阅读并知悉”按钮。");
         Say("已点击蓝色知悉按钮，正在检查收货信息确认页。");
@@ -1163,13 +1257,14 @@ class MainForm : Form
         return text.ToString();
     }
 
-    void ProcessFeedback(BrowserWindow w, string text)
+    void ProcessFeedback(BrowserWindow w, string text, int id)
     {
-        if (!running) return;
+        if (!running || id != runId) return;
         var capacityReason = new[] { "今日接单数量已满", "接单数量已满", "今日已满", "名额已满", "人数已满", "名额已抢完" }
             .FirstOrDefault(reason => string.Concat(text.Where(c => !char.IsWhiteSpace(c))).Contains(reason));
         if (capacityReason != null)
         {
+            if (!running || id != runId) return;
             CloseCapacityNotice(w, capacityReason);
             string result = capacityReason.StartsWith("今日") || capacityReason == "接单数量已满"
                 ? "今日数量已满，抢单失败" : capacityReason;
@@ -1190,8 +1285,10 @@ class MainForm : Form
         }
         var doc = GetDocument(w);
         if (!termsHandled && doc != null) CheckFreeShipping(doc);
-        if (HandleKnownTerms(w)) { feedbackChecks = 0; QueueFeedback(w); return; }
-        if (TryContinueOrderStep(w)) return;
+        if (!running || id != runId) return;
+        if (HandleKnownTerms(w, id)) { feedbackChecks = 0; QueueFeedback(w); return; }
+        if (!running || id != runId) return;
+        if (TryContinueOrderStep(w, id)) return;
         if (++feedbackChecks < MaxFeedbackChecks) { QueueFeedback(w); return; }
         string[] quoteSteps = { "打开收货地址编辑", "选择默认收货地址", "打开联系方式编辑",
             "选择默认联系人", "提交询价" };
@@ -1200,16 +1297,17 @@ class MainForm : Form
         FinishAttempt(w, "等待超时，当前步骤：" + pendingStep + "。");
     }
 
-    bool TryContinueOrderStep(BrowserWindow w)
+    bool TryContinueOrderStep(BrowserWindow w, int id)
     {
-        if (!termsHandled || orderSubmitHandled) return false;
+        if (!termsHandled || orderSubmitHandled || !running || id != runId) return false;
         var doc = GetDocument(w);
         if (doc == null) return false;
         var quoteButton = FindNamed(doc, ControlType.Button, "提交询价");
-        return (quoteButton != null || quoteSelectionSteps > 0) && ContinueQuote(w, doc, quoteButton);
+        return (quoteButton != null || quoteSelectionSteps > 0) &&
+            ContinueQuote(w, doc, quoteButton, id);
     }
 
-    bool ContinueQuote(BrowserWindow window, AutomationElement doc, AutomationElement submit)
+    bool ContinueQuote(BrowserWindow window, AutomationElement doc, AutomationElement submit, int id)
     {
         var controls = doc.FindAll(TreeScope.Descendants, Condition.TrueCondition)
             .Cast<AutomationElement>().Where(e => !e.Current.IsOffscreen).ToList();
@@ -1255,6 +1353,7 @@ class MainForm : Form
                 description = "已点击「提交询价」，正在检查页面结果。";
             }
         }
+        if (!running || id != runId) return false;
         if (!ClickElement(action)) throw new InvalidOperationException("无法操作询价页控件：" + action.Current.Name);
         if (quoteSelectionSteps == 4) orderSubmitHandled = true;
         else quoteSelectionSteps++;
@@ -1388,6 +1487,13 @@ class MainForm : Form
 
     void FinishAttempt(BrowserWindow window, string result, bool showFailure = true, string summary = null)
     {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action(() => FinishAttempt(window, result, showFailure, summary))); }
+            catch (InvalidOperationException) { }
+            return;
+        }
         Say("[" + window.Process + "] " + (summary ?? "") + result);
         if (showFailure) ShowOrderNotice(window, result);
         if (pendingWindows.Count > 0)
