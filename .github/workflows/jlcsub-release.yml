@@ -1,0 +1,32 @@
+name: Build and release JLCSub SXR
+
+on:
+  push:
+    tags:
+      - "sxr-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build updater and package
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(5)
+          .\jlcsub\build.ps1 -Version $version
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(5)
+          gh release create "$env:GITHUB_REF_NAME" `
+            ".\jlcsub\dist\JLCSub-Core-v$version.exe" `
+            ".\jlcsub\dist\JLCSub-SXR-v$version.zip" `
+            --verify-tag `
+            --title "JLCSub SXR v$version" `
+            --generate-notes
