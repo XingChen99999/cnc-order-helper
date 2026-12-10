@@ -65,6 +65,7 @@ class MainForm : Form
     FlowLayoutPanel customTime = new FlowLayoutPanel();
     TextBox customHour = new TextBox(), customMinute = new TextBox();
     Button findOpenWindow = new Button(), testFlowButton = new Button(), start = new Button(), stop = new Button();
+    Button updateButton = new Button();
     Label countdown = new Label(), status = new Label();
     TextBox log = new TextBox();
     System.Windows.Forms.Timer uiTimer = new System.Windows.Forms.Timer();
@@ -98,20 +99,36 @@ class MainForm : Form
         uiTimer.Interval = 200;
         uiTimer.Tick += (s, e) => UpdateCountdown();
         uiTimer.Start();
-        Shown += async (s, e) => await CheckForUpdatesAtStartup();
+        Shown += async (s, e) => await CheckForUpdates(false);
     }
 
-    async Task CheckForUpdatesAtStartup()
+    async Task CheckForUpdates(bool manual)
     {
-        await Task.Delay(1600);
+        if (manual)
+        {
+            updateButton.Enabled = false;
+            updateButton.Text = "正在检查…";
+        }
+        else
+        {
+            await Task.Delay(1600);
+        }
+
         try
         {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             ReleaseInfo release = await Task.Run(new Func<ReleaseInfo>(LoadLatestRelease));
             Version current, latest;
             if (!Version.TryParse(AppVersion, out current) ||
-                !Version.TryParse(release.Version, out latest) || latest <= current)
+                !Version.TryParse(release.Version, out latest))
+                throw new InvalidOperationException("版本号格式无效。");
+            if (latest <= current)
+            {
+                if (manual && !IsDisposed)
+                    MessageBox.Show(this, "当前已经是最新版本 v" + AppVersion + "。",
+                        "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
+            }
 
             Say("发现新版本 v" + release.Version + "。");
             var answer = MessageBox.Show(
@@ -132,11 +149,27 @@ class MainForm : Form
         }
         catch (WebException ex)
         {
-            Say("自动检查更新失败：" + ex.Status + "。");
+            string message = "检查更新失败：" + ex.Status + "。";
+            Say((manual ? "手动" : "自动") + message);
+            if (manual && !IsDisposed)
+                MessageBox.Show(this, message, "检查更新失败",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         catch (Exception ex)
         {
-            Say("自动检查更新失败：" + ex.Message);
+            string message = "检查更新失败：" + ex.Message;
+            Say((manual ? "手动" : "自动") + message);
+            if (manual && !IsDisposed)
+                MessageBox.Show(this, message, "检查更新失败",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            if (manual && !IsDisposed)
+            {
+                updateButton.Text = "检查最新版本";
+                updateButton.Enabled = true;
+            }
         }
     }
 
@@ -258,6 +291,14 @@ class MainForm : Form
             TopMost = !TopMost;
             pin.Text = TopMost ? "取消置顶" : "置顶";
         };
+        updateButton.Text = "检查最新版本";
+        StyleButton(updateButton, Color.FromArgb(222, 235, 240),
+            Color.FromArgb(30, 60, 70), 160);
+        updateButton.Location = new Point(pin.Left - updateButton.Width - 8, 16);
+        updateButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        updateButton.BringToFront();
+        updateButton.Click += async (s, e) => await CheckForUpdates(true);
+        Controls.Add(updateButton);
 
         AddLabel(root, "浏览器", 0);
         var browserChoices = new FlowLayoutPanel { Anchor = AnchorStyles.Left, AutoSize = true, WrapContents = false, Margin = Padding.Empty };
