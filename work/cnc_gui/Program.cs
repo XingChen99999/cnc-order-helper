@@ -167,7 +167,7 @@ class MainForm : Form
         {
             if (manual && !IsDisposed)
             {
-                updateButton.Text = "检查最新版本";
+                updateButton.Text = "检测更新并下载最新";
                 updateButton.Enabled = true;
             }
         }
@@ -295,9 +295,9 @@ class MainForm : Form
             TopMost = !TopMost;
             pin.Text = TopMost ? "取消置顶" : "置顶";
         };
-        updateButton.Text = "检查最新版本";
+        updateButton.Text = "检测更新并下载最新";
         StyleButton(updateButton, Color.FromArgb(222, 235, 240),
-            Color.FromArgb(30, 60, 70), 160);
+            Color.FromArgb(30, 60, 70), 210);
         updateButton.Location = new Point(pin.Left - updateButton.Width - 8, 16);
         updateButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         updateButton.BringToFront();
