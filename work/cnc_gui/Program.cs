@@ -145,7 +145,7 @@ class MainForm : Form
 
             string downloaded = await Task.Run(new Func<string>(() => DownloadAndVerify(release)));
             if (running || IsDisposed) { File.Delete(downloaded); return; }
-            StartSelfUpdate(downloaded);
+            StartSelfUpdate(downloaded, release.Version);
         }
         catch (WebException ex)
         {
@@ -234,34 +234,62 @@ class MainForm : Form
         return path;
     }
 
-    void StartSelfUpdate(string downloaded)
+    void StartSelfUpdate(string downloaded, string version)
     {
         string target = Application.ExecutablePath;
+        string expectedSha256;
+        using (var sha = SHA256.Create())
+        using (var stream = File.OpenRead(downloaded))
+            expectedSha256 = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
         string script = Path.Combine(Path.GetTempPath(), "CncOrderHelper-update-" +
             Guid.NewGuid().ToString("N") + ".ps1");
+        string logPath = Path.Combine(Path.GetDirectoryName(target), "CncOrderHelper-update.log");
         File.WriteAllText(script,
-            "param([int]$WaitPid,[string]$Downloaded,[string]$Target)\r\n" +
-            "Wait-Process -Id $WaitPid\r\n" +
+            "param([int]$WaitPid,[string]$Downloaded,[string]$Target,[string]$ExpectedSha256,[string]$Version,[string]$LogPath)\r\n" +
             "$ErrorActionPreference = 'Stop'\r\n" +
-            "$backup = $Target + '.previous'\r\n" +
-            "try { [IO.File]::Replace($Downloaded, $Target, $backup) } catch { Move-Item -LiteralPath $Downloaded -Destination $Target -Force }\r\n" +
-            "Start-Process -FilePath $Target\r\n" +
-            "if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }\r\n" +
+            "function Log([string]$m) { Add-Content -LiteralPath $LogPath -Encoding UTF8 -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) }\r\n" +
+            "try {\r\n" +
+            "  Log ('开始安装 v' + $Version)\r\n" +
+            "  Wait-Process -Id $WaitPid -Timeout 60 -ErrorAction Stop\r\n" +
+            "  $actual = (Get-FileHash -LiteralPath $Downloaded -Algorithm SHA256).Hash.ToLowerInvariant()\r\n" +
+            "  if ($actual -ne $ExpectedSha256) { throw '下载文件哈希不匹配' }\r\n" +
+            "  $backup = $Target + '.previous'\r\n" +
+            "  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }\r\n" +
+            "  [IO.File]::Replace($Downloaded, $Target, $backup)\r\n" +
+            "  Log '程序替换成功，正在启动新版'\r\n" +
+            "  $proc = Start-Process -FilePath $Target -PassThru\r\n" +
+            "  Start-Sleep -Seconds 3\r\n" +
+            "  if ($proc.HasExited) { throw ('新版启动后立即退出，退出码 ' + $proc.ExitCode) }\r\n" +
+            "  Log ('新版启动成功，进程号 ' + $proc.Id)\r\n" +
+            "  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }\r\n" +
+            "} catch {\r\n" +
+            "  Log ('安装失败：' + $_.Exception.Message)\r\n" +
+            "  $backup = $Target + '.previous'\r\n" +
+            "  if ((Test-Path -LiteralPath $backup) -and (Test-Path -LiteralPath $Target)) { Copy-Item -LiteralPath $backup -Destination $Target -Force; Log '已恢复旧版程序' }\r\n" +
+            "  Start-Process -FilePath 'notepad.exe' -ArgumentList ('\"' + $LogPath + '\"')\r\n" +
+            "}\r\n" +
             "Remove-Item -LiteralPath $PSCommandPath -Force\r\n",
             new UTF8Encoding(true));
         string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
             @"WindowsPowerShell\v1.0\powershell.exe");
+        string args = "-NoProfile -WindowStyle Hidden -File " + QuoteArgument(script) +
+            " -WaitPid " + Process.GetCurrentProcess().Id +
+            " -Downloaded " + QuoteArgument(downloaded) +
+            " -Target " + QuoteArgument(target) +
+            " -ExpectedSha256 " + QuoteArgument(expectedSha256) +
+            " -Version " + QuoteArgument(version) +
+            " -LogPath " + QuoteArgument(logPath);
         var startInfo = new ProcessStartInfo
         {
             FileName = powershell,
-            Arguments = "-NoProfile -WindowStyle Hidden -File " +
-                QuoteArgument(script) + " -WaitPid " + Process.GetCurrentProcess().Id +
-                " -Downloaded " + QuoteArgument(downloaded) + " -Target " + QuoteArgument(target),
+            Arguments = args,
             UseShellExecute = false,
             CreateNoWindow = true,
             WindowStyle = ProcessWindowStyle.Hidden
         };
-        Process.Start(startInfo);
+        var installer = Process.Start(startInfo);
+        if (installer == null)
+            throw new InvalidOperationException("无法启动更新安装器；当前程序仍保持打开。");
         Application.Exit();
     }
 
