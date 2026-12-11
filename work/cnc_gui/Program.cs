@@ -244,7 +244,11 @@ class MainForm : Form
         string script = Path.Combine(Path.GetTempPath(), "CncOrderHelper-update-" +
             Guid.NewGuid().ToString("N") + ".ps1");
         string readyPath = script + ".ready";
-        string logPath = Path.Combine(Path.GetDirectoryName(target), "CncOrderHelper-update.log");
+        string logDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "CncOrderHelper");
+        Directory.CreateDirectory(logDirectory);
+        string logPath = Path.Combine(logDirectory, "update.log");
         File.WriteAllText(script,
             "param([int]$WaitPid,[string]$Downloaded,[string]$Target,[string]$ExpectedSha256,[string]$Version,[string]$LogPath,[string]$ReadyPath)\r\n" +
             "$ErrorActionPreference = 'Stop'\r\n" +
@@ -296,7 +300,7 @@ class MainForm : Form
         if (installer == null)
             throw new InvalidOperationException("无法启动更新安装器；当前程序仍保持打开。");
         bool ready = false;
-        for (int attempt = 0; attempt < 30; attempt++)
+        for (int attempt = 0; attempt < 200; attempt++)
         {
             if (File.Exists(readyPath)) { ready = true; break; }
             if (installer.HasExited) break;
@@ -307,7 +311,10 @@ class MainForm : Form
             try { if (!installer.HasExited) installer.Kill(); } catch { }
             try { File.Delete(script); } catch { }
             try { File.Delete(readyPath); } catch { }
-            throw new InvalidOperationException("更新安装器未能启动；当前版本保持运行，请稍后重试。");
+            string failure = installer.HasExited
+                ? "更新安装器已退出，退出码 " + installer.ExitCode
+                : "更新安装器启动确认超时";
+            throw new InvalidOperationException(failure + "；当前版本保持运行，请稍后重试。");
         }
         Application.Exit();
     }
