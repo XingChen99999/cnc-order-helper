@@ -1008,9 +1008,24 @@ class MainForm : Form
         try
         {
             object invokeObject;
-            if (!element.TryGetCurrentPattern(InvokePattern.Pattern, out invokeObject)) return false;
-            ((InvokePattern)invokeObject).Invoke();
-            return true;
+            if (element.TryGetCurrentPattern(InvokePattern.Pattern, out invokeObject))
+            {
+                ((InvokePattern)invokeObject).Invoke();
+                return true;
+            }
+            object legacyObject;
+            var legacyPattern = AutomationPattern.LookupById(10018);
+            if (legacyPattern != null &&
+                element.TryGetCurrentPattern(legacyPattern, out legacyObject))
+            {
+                var defaultAction = legacyObject.GetType().GetMethod("DoDefaultAction");
+                if (defaultAction != null)
+                {
+                    defaultAction.Invoke(legacyObject, null);
+                    return true;
+                }
+            }
+            return false;
         }
         catch { return false; }
     }
@@ -1350,12 +1365,18 @@ class MainForm : Form
                     names.Contains("请添加发票信息") || names.Contains("请先选择收货地址") ||
                     !submit.Current.IsEnabled) return false;
                 action = submit;
-                description = "已点击「提交询价」，正在检查页面结果。";
+                description = "正在点击最后一步「提交询价」。";
             }
         }
         if (!running || id != runId) return false;
-        if (!ClickElement(action)) throw new InvalidOperationException("无法操作询价页控件：" + action.Current.Name);
-        if (quoteSelectionSteps == 4) orderSubmitHandled = true;
+        if (!ClickElement(action))
+            throw new InvalidOperationException("无法操作询价页控件：" + action.Current.Name +
+                "（页面未提供可用的标准点击或默认操作）。");
+        if (quoteSelectionSteps == 4)
+        {
+            orderSubmitHandled = true;
+            description = "已点击最后一步「提交询价」，正在检查提交结果。";
+        }
         else quoteSelectionSteps++;
         Say(description);
         feedbackChecks = 0;
