@@ -243,13 +243,15 @@ class MainForm : Form
             expectedSha256 = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
         string script = Path.Combine(Path.GetTempPath(), "CncOrderHelper-update-" +
             Guid.NewGuid().ToString("N") + ".ps1");
+        string readyPath = script + ".ready";
         string logPath = Path.Combine(Path.GetDirectoryName(target), "CncOrderHelper-update.log");
         File.WriteAllText(script,
-            "param([int]$WaitPid,[string]$Downloaded,[string]$Target,[string]$ExpectedSha256,[string]$Version,[string]$LogPath)\r\n" +
+            "param([int]$WaitPid,[string]$Downloaded,[string]$Target,[string]$ExpectedSha256,[string]$Version,[string]$LogPath,[string]$ReadyPath)\r\n" +
             "$ErrorActionPreference = 'Stop'\r\n" +
             "function Log([string]$m) { Add-Content -LiteralPath $LogPath -Encoding UTF8 -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) }\r\n" +
             "try {\r\n" +
             "  Log ('开始安装 v' + $Version)\r\n" +
+            "  [IO.File]::WriteAllText($ReadyPath, 'ready')\r\n" +
             "  Wait-Process -Id $WaitPid -Timeout 60 -ErrorAction Stop\r\n" +
             "  $actual = (Get-FileHash -LiteralPath $Downloaded -Algorithm SHA256).Hash.ToLowerInvariant()\r\n" +
             "  if ($actual -ne $ExpectedSha256) { throw '下载文件哈希不匹配' }\r\n" +
@@ -257,7 +259,7 @@ class MainForm : Form
             "  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }\r\n" +
             "  [IO.File]::Replace($Downloaded, $Target, $backup)\r\n" +
             "  Log '程序替换成功，正在启动新版'\r\n" +
-            "  $proc = Start-Process -FilePath $Target -PassThru\r\n" +
+            "  $proc = Start-Process -FilePath $Target -WorkingDirectory ([IO.Path]::GetDirectoryName($Target)) -PassThru\r\n" +
             "  Start-Sleep -Seconds 3\r\n" +
             "  if ($proc.HasExited) { throw ('新版启动后立即退出，退出码 ' + $proc.ExitCode) }\r\n" +
             "  Log ('新版启动成功，进程号 ' + $proc.Id)\r\n" +
@@ -265,10 +267,12 @@ class MainForm : Form
             "} catch {\r\n" +
             "  Log ('安装失败：' + $_.Exception.Message)\r\n" +
             "  $backup = $Target + '.previous'\r\n" +
-            "  if ((Test-Path -LiteralPath $backup) -and (Test-Path -LiteralPath $Target)) { Copy-Item -LiteralPath $backup -Destination $Target -Force; Log '已恢复旧版程序' }\r\n" +
-            "  Start-Process -FilePath 'notepad.exe' -ArgumentList ('\"' + $LogPath + '\"')\r\n" +
+            "  if (Test-Path -LiteralPath $backup) { Copy-Item -LiteralPath $backup -Destination $Target -Force; Log '已恢复旧版程序'; Start-Process -FilePath $Target -WorkingDirectory ([IO.Path]::GetDirectoryName($Target)) }\r\n" +
+            "  Add-Type -AssemblyName System.Windows.Forms\r\n" +
+            "  [Windows.Forms.MessageBox]::Show(('更新未完成，已尝试恢复旧版。日志：' + $LogPath), 'CNC 助手更新') | Out-Null\r\n" +
             "}\r\n" +
-            "Remove-Item -LiteralPath $PSCommandPath -Force\r\n",
+            "Remove-Item -LiteralPath $PSCommandPath -Force\r\n" +
+            "Remove-Item -LiteralPath $ReadyPath -Force -ErrorAction SilentlyContinue\r\n",
             new UTF8Encoding(true));
         string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
             @"WindowsPowerShell\v1.0\powershell.exe");
@@ -278,7 +282,8 @@ class MainForm : Form
             " -Target " + QuoteArgument(target) +
             " -ExpectedSha256 " + QuoteArgument(expectedSha256) +
             " -Version " + QuoteArgument(version) +
-            " -LogPath " + QuoteArgument(logPath);
+            " -LogPath " + QuoteArgument(logPath) +
+            " -ReadyPath " + QuoteArgument(readyPath);
         var startInfo = new ProcessStartInfo
         {
             FileName = powershell,
@@ -290,6 +295,20 @@ class MainForm : Form
         var installer = Process.Start(startInfo);
         if (installer == null)
             throw new InvalidOperationException("无法启动更新安装器；当前程序仍保持打开。");
+        bool ready = false;
+        for (int attempt = 0; attempt < 30; attempt++)
+        {
+            if (File.Exists(readyPath)) { ready = true; break; }
+            if (installer.HasExited) break;
+            Thread.Sleep(100);
+        }
+        if (!ready)
+        {
+            try { if (!installer.HasExited) installer.Kill(); } catch { }
+            try { File.Delete(script); } catch { }
+            try { File.Delete(readyPath); } catch { }
+            throw new InvalidOperationException("更新安装器未能启动；当前版本保持运行，请稍后重试。");
+        }
         Application.Exit();
     }
 
