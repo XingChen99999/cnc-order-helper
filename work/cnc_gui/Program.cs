@@ -87,7 +87,7 @@ class MainForm : Form
 
     public MainForm()
     {
-        Text = "CNC 样品定时助手";
+        Text = "CNC 样品定时助手 v" + AppVersion;
         Width = 930; Height = 720; MinimumSize = new Size(900, 650);
         StartPosition = FormStartPosition.CenterScreen; TopMost = true;
         BackColor = Color.FromArgb(241, 245, 249);
@@ -133,7 +133,7 @@ class MainForm : Form
             Say("发现新版本 v" + release.Version + "。");
             var answer = MessageBox.Show(
                 "发现 CNC 助手新版本 v" + release.Version + "，当前版本 v" + AppVersion +
-                "。\n\n现在下载并安装更新吗？",
+                "。\n\n点击“是”后会下载更新，校验成功后替换当前程序并自动重新打开。",
                 "发现新版本", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
             if (answer != DialogResult.Yes) return;
             if (running)
@@ -243,8 +243,10 @@ class MainForm : Form
             "param([int]$WaitPid,[string]$Downloaded,[string]$Target)\r\n" +
             "Wait-Process -Id $WaitPid\r\n" +
             "$ErrorActionPreference = 'Stop'\r\n" +
-            "[IO.File]::Replace($Downloaded, $Target, $null)\r\n" +
+            "$backup = $Target + '.previous'\r\n" +
+            "try { [IO.File]::Replace($Downloaded, $Target, $backup) } catch { Move-Item -LiteralPath $Downloaded -Destination $Target -Force }\r\n" +
             "Start-Process -FilePath $Target\r\n" +
+            "if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }\r\n" +
             "Remove-Item -LiteralPath $PSCommandPath -Force\r\n",
             new UTF8Encoding(true));
         string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
