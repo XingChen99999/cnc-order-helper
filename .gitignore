@@ -9,4 +9,6 @@ obj/
 .idea/
 
 dist/
+packages/
+.packages/
 

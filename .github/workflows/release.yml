@@ -13,11 +13,33 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Restore updater dependencies
+        shell: pwsh
+        run: |
+          $nuget = Join-Path $env:RUNNER_TEMP "nuget.exe"
+          Invoke-WebRequest "https://dist.nuget.org/win-x86-commandline/v6.11.1/nuget.exe" -OutFile $nuget
+          & $nuget install .\packages.config -OutputDirectory .\packages -ConfigFile .\NuGet.Config -Framework net462 -NonInteractive -DirectDownload
+          if ($LASTEXITCODE -ne 0) { throw "NuGet restore failed: $LASTEXITCODE" }
       - name: Build desktop app
         shell: pwsh
         run: .\build.ps1 -Version $env:GITHUB_REF_NAME
+      - name: Package portable single-file app
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          $archive = ".\dist\CncOrderHelper-v$version.zip"
+          Compress-Archive -LiteralPath ".\dist\CncOrderHelper.exe" -DestinationPath $archive -Force
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $archive))
+          try {
+            if ($zip.Entries.Count -ne 1 -or $zip.Entries[0].FullName -ne "CncOrderHelper.exe") {
+              throw "The update archive must contain only CncOrderHelper.exe."
+            }
+          } finally { $zip.Dispose() }
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
-        run: gh release create "$env:GITHUB_REF_NAME" ".\dist\CncOrderHelper.exe" --verify-tag --generate-notes
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          gh release create "$env:GITHUB_REF_NAME" ".\dist\CncOrderHelper-v$version.zip" --verify-tag --generate-notes

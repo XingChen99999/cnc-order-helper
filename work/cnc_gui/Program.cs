@@ -9,11 +9,13 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Security.Cryptography;
 using System.Net;
 using System.Web.Script.Serialization;
 using System.Windows.Automation;
 using System.Windows.Forms;
+using Onova;
+using Onova.Models;
+using Onova.Services;
 
 static class Program
 {
@@ -21,7 +23,25 @@ static class Program
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new MainForm());
+        UpdaterResourceResolver.Install();
+        try { Application.Run(new MainForm()); }
+        catch (Exception ex)
+        {
+            string message = "CNC 助手启动失败：" + ex.Message;
+            try
+            {
+                string directory = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "CncOrderHelper");
+                Directory.CreateDirectory(directory);
+                File.AppendAllText(Path.Combine(directory, "startup.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + Environment.NewLine +
+                    ex + Environment.NewLine + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
+            MessageBox.Show(message + "\n\n详细信息已保存到 LocalAppData\\CncOrderHelper\\startup.log",
+                "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 }
 
@@ -41,7 +61,8 @@ class OrderNotice : Form
 class MainForm : Form
 {
     static readonly string AppVersion = typeof(MainForm).Assembly.GetName().Version.ToString(3);
-    const string ReleasesApi = "https://api.github.com/repos/XingChen99999/cnc-order-helper/releases/latest";
+    static readonly Version UpdateVersion = new Version(AppVersion);
+    readonly UpdateManager updateManager;
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
@@ -87,6 +108,10 @@ class MainForm : Form
 
     public MainForm()
     {
+        updateManager = new UpdateManager(
+            new AssemblyMetadata("CncOrderHelper", UpdateVersion, Application.ExecutablePath),
+            new GithubPackageResolver("XingChen99999", "cnc-order-helper", "CncOrderHelper-*.zip"),
+            new ZipPackageExtractor());
         Text = "CNC 样品定时助手 v" + AppVersion;
         Width = 930; Height = 720; MinimumSize = new Size(900, 650);
         StartPosition = FormStartPosition.CenterScreen; TopMost = true;
@@ -117,12 +142,9 @@ class MainForm : Form
         try
         {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-            ReleaseInfo release = await Task.Run(new Func<ReleaseInfo>(LoadLatestRelease));
-            Version current, latest;
-            if (!Version.TryParse(AppVersion, out current) ||
-                !Version.TryParse(release.Version, out latest))
-                throw new InvalidOperationException("版本号格式无效。");
-            if (latest <= current)
+            var result = await updateManager.CheckForUpdatesAsync();
+            Version latest = result.LastVersion;
+            if (!result.CanUpdate || latest == null)
             {
                 if (manual && !IsDisposed)
                     MessageBox.Show(this, "当前已经是最新版本 v" + AppVersion + "。",
@@ -130,9 +152,9 @@ class MainForm : Form
                 return;
             }
 
-            Say("发现新版本 v" + release.Version + "。");
+            Say("发现新版本 v" + latest + "。");
             var answer = MessageBox.Show(
-                "发现 CNC 助手新版本 v" + release.Version + "，当前版本 v" + AppVersion +
+                "发现 CNC 助手新版本 v" + latest + "，当前版本 v" + AppVersion +
                 "。\n\n点击“是”后会下载更新，校验成功后替换当前程序并自动重新打开。",
                 "发现新版本", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
             if (answer != DialogResult.Yes) return;
@@ -143,9 +165,26 @@ class MainForm : Form
                 return;
             }
 
-            string downloaded = await Task.Run(new Func<string>(() => DownloadAndVerify(release)));
-            if (running || IsDisposed) { File.Delete(downloaded); return; }
-            StartSelfUpdate(downloaded, release.Version);
+            updateButton.Enabled = false;
+            updateButton.Text = "正在准备更新…";
+            await updateManager.PrepareUpdateAsync(latest);
+            if (running || IsDisposed) return;
+            updateManager.LaunchUpdater(latest, true);
+            Application.Exit();
+        }
+        catch (Onova.Exceptions.LockFileNotAcquiredException)
+        {
+            const string message = "另一个程序实例正在准备更新，请稍后再试。";
+            Say(message);
+            if (manual && !IsDisposed)
+                MessageBox.Show(this, message, "更新进行中", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Onova.Exceptions.UpdaterAlreadyLaunchedException)
+        {
+            const string message = "更新器已经启动，请等待更新完成。";
+            Say(message);
+            if (manual && !IsDisposed)
+                MessageBox.Show(this, message, "更新进行中", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (WebException ex)
         {
@@ -171,157 +210,6 @@ class MainForm : Form
                 updateButton.Enabled = true;
             }
         }
-    }
-
-    sealed class ReleaseInfo
-    {
-        public string Version;
-        public string Url;
-        public string Sha256;
-    }
-
-    ReleaseInfo LoadLatestRelease()
-    {
-        using (var client = new WebClient())
-        {
-            client.Headers[HttpRequestHeader.UserAgent] = "CncOrderHelper/" + AppVersion;
-            client.Headers[HttpRequestHeader.Accept] = "application/vnd.github+json";
-            string json = client.DownloadString(ReleasesApi);
-            var serializer = new JavaScriptSerializer();
-            var release = serializer.Deserialize<Dictionary<string, object>>(json);
-            string tag = Convert.ToString(release["tag_name"]);
-            var assets = release["assets"] as System.Collections.IEnumerable;
-            if (assets == null)
-                throw new InvalidOperationException("GitHub Release 附件列表格式无效。");
-            foreach (object item in assets)
-            {
-                var asset = item as Dictionary<string, object>;
-                if (asset == null) continue;
-                if (!string.Equals(Convert.ToString(asset["name"]), "CncOrderHelper.exe",
-                    StringComparison.OrdinalIgnoreCase)) continue;
-                string digest = asset.ContainsKey("digest") ? Convert.ToString(asset["digest"]) : "";
-                if (!digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("Release 未提供 SHA-256 摘要，已取消更新。");
-                return new ReleaseInfo
-                {
-                    Version = tag.TrimStart('v', 'V'),
-                    Url = Convert.ToString(asset["browser_download_url"]),
-                    Sha256 = digest.Substring("sha256:".Length)
-                };
-            }
-            throw new InvalidOperationException("最新 Release 中没有 CncOrderHelper.exe。");
-        }
-    }
-
-    string DownloadAndVerify(ReleaseInfo release)
-    {
-        string path = Application.ExecutablePath + "." + Guid.NewGuid().ToString("N") + ".update";
-        using (var client = new WebClient())
-        {
-            client.Headers[HttpRequestHeader.UserAgent] = "CncOrderHelper/" + AppVersion;
-            client.DownloadFile(release.Url, path);
-        }
-        using (var sha = SHA256.Create())
-        using (var stream = File.OpenRead(path))
-        {
-            string actual = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
-            if (!string.Equals(actual, release.Sha256, StringComparison.OrdinalIgnoreCase))
-            {
-                File.Delete(path);
-                throw new InvalidOperationException("更新文件 SHA-256 校验失败，未安装。");
-            }
-        }
-        return path;
-    }
-
-    void StartSelfUpdate(string downloaded, string version)
-    {
-        string target = Application.ExecutablePath;
-        string expectedSha256;
-        using (var sha = SHA256.Create())
-        using (var stream = File.OpenRead(downloaded))
-            expectedSha256 = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
-        string script = Path.Combine(Path.GetTempPath(), "CncOrderHelper-update-" +
-            Guid.NewGuid().ToString("N") + ".ps1");
-        string readyPath = script + ".ready";
-        string logDirectory = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "CncOrderHelper");
-        Directory.CreateDirectory(logDirectory);
-        string logPath = Path.Combine(logDirectory, "update.log");
-        File.WriteAllText(script,
-            "param([int]$WaitPid,[string]$Downloaded,[string]$Target,[string]$ExpectedSha256,[string]$Version,[string]$LogPath,[string]$ReadyPath)\r\n" +
-            "$ErrorActionPreference = 'Stop'\r\n" +
-            "function Log([string]$m) { Add-Content -LiteralPath $LogPath -Encoding UTF8 -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) }\r\n" +
-            "try {\r\n" +
-            "  Log ('开始安装 v' + $Version)\r\n" +
-            "  [IO.File]::WriteAllText($ReadyPath, 'ready')\r\n" +
-            "  Wait-Process -Id $WaitPid -Timeout 60 -ErrorAction Stop\r\n" +
-            "  $actual = (Get-FileHash -LiteralPath $Downloaded -Algorithm SHA256).Hash.ToLowerInvariant()\r\n" +
-            "  if ($actual -ne $ExpectedSha256) { throw '下载文件哈希不匹配' }\r\n" +
-            "  $backup = $Target + '.previous'\r\n" +
-            "  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }\r\n" +
-            "  [IO.File]::Replace($Downloaded, $Target, $backup)\r\n" +
-            "  Log '程序替换成功，正在启动新版'\r\n" +
-            "  $proc = Start-Process -FilePath $Target -WorkingDirectory ([IO.Path]::GetDirectoryName($Target)) -PassThru\r\n" +
-            "  Start-Sleep -Seconds 3\r\n" +
-            "  if ($proc.HasExited) { throw ('新版启动后立即退出，退出码 ' + $proc.ExitCode) }\r\n" +
-            "  Log ('新版启动成功，进程号 ' + $proc.Id)\r\n" +
-            "  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }\r\n" +
-            "} catch {\r\n" +
-            "  Log ('安装失败：' + $_.Exception.Message)\r\n" +
-            "  $backup = $Target + '.previous'\r\n" +
-            "  if (Test-Path -LiteralPath $backup) { Copy-Item -LiteralPath $backup -Destination $Target -Force; Log '已恢复旧版程序'; Start-Process -FilePath $Target -WorkingDirectory ([IO.Path]::GetDirectoryName($Target)) }\r\n" +
-            "  Add-Type -AssemblyName System.Windows.Forms\r\n" +
-            "  [Windows.Forms.MessageBox]::Show(('更新未完成，已尝试恢复旧版。日志：' + $LogPath), 'CNC 助手更新') | Out-Null\r\n" +
-            "}\r\n" +
-            "Remove-Item -LiteralPath $PSCommandPath -Force\r\n" +
-            "Remove-Item -LiteralPath $ReadyPath -Force -ErrorAction SilentlyContinue\r\n",
-            new UTF8Encoding(true));
-        string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
-            @"WindowsPowerShell\v1.0\powershell.exe");
-        string args = "-NoProfile -WindowStyle Hidden -File " + QuoteArgument(script) +
-            " -WaitPid " + Process.GetCurrentProcess().Id +
-            " -Downloaded " + QuoteArgument(downloaded) +
-            " -Target " + QuoteArgument(target) +
-            " -ExpectedSha256 " + QuoteArgument(expectedSha256) +
-            " -Version " + QuoteArgument(version) +
-            " -LogPath " + QuoteArgument(logPath) +
-            " -ReadyPath " + QuoteArgument(readyPath);
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = powershell,
-            Arguments = args,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WindowStyle = ProcessWindowStyle.Hidden
-        };
-        var installer = Process.Start(startInfo);
-        if (installer == null)
-            throw new InvalidOperationException("无法启动更新安装器；当前程序仍保持打开。");
-        bool ready = false;
-        for (int attempt = 0; attempt < 200; attempt++)
-        {
-            if (File.Exists(readyPath)) { ready = true; break; }
-            if (installer.HasExited) break;
-            Thread.Sleep(100);
-        }
-        if (!ready)
-        {
-            try { if (!installer.HasExited) installer.Kill(); } catch { }
-            try { File.Delete(script); } catch { }
-            try { File.Delete(readyPath); } catch { }
-            string failure = installer.HasExited
-                ? "更新安装器已退出，退出码 " + installer.ExitCode
-                : "更新安装器启动确认超时";
-            throw new InvalidOperationException(failure + "；当前版本保持运行，请稍后重试。");
-        }
-        Application.Exit();
-    }
-
-    static string QuoteArgument(string value)
-    {
-        return "\"" + value.Replace("\"", "\\\"") + "\"";
     }
 
     void Build()
@@ -1612,7 +1500,12 @@ class MainForm : Form
         countdown.Text = string.Format("{0:00}:{1:00}:{2:00}", (int)remaining.TotalHours, remaining.Minutes, remaining.Seconds);
     }
 
-    protected override void OnFormClosing(FormClosingEventArgs e) { StopWaiting(); base.OnFormClosing(e); }
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        StopWaiting();
+        updateManager.Dispose();
+        base.OnFormClosing(e);
+    }
 }
 
 
