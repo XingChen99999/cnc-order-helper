@@ -1186,6 +1186,11 @@ class MainForm : Form
         bool checkedNotice = checkbox != null && checkbox.TryGetCurrentPattern(TogglePattern.Pattern, out pattern)
             ? EnsureChecked(checkbox, () => FindNoticeCheckbox(GetDocument(w)))
             : EnsureVisibleNoticeChecked(w);
+        // Some Chromium based browsers expose a TogglePattern that accepts the
+        // toggle but does not report the updated state. Recheck the visible
+        // checkbox in this specific browser window before declaring failure.
+        if (!checkedNotice)
+            checkedNotice = EnsureVisibleNoticeChecked(w);
         if (!checkedNotice)
             throw new InvalidOperationException("无法确认温馨提示方框已勾选，流程停在说明弹窗。");
         Say("已确认“我已阅读并同意以上说明”处于勾选状态。");
